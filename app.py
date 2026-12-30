@@ -36,6 +36,8 @@ def init():
     with db() as con:
         con.executescript('''CREATE TABLE IF NOT EXISTS orders(id TEXT PRIMARY KEY,address TEXT NOT NULL,apn TEXT,email TEXT NOT NULL,access_token TEXT NOT NULL,payment_status TEXT NOT NULL DEFAULT 'unpaid',created_at TEXT NOT NULL,updated_at TEXT NOT NULL,badge_status TEXT NOT NULL DEFAULT 'not_eligible',records_checked_at TEXT,badge_updated_at TEXT,review_due_at TEXT);
         CREATE TABLE IF NOT EXISTS findings(id INTEGER PRIMARY KEY AUTOINCREMENT,order_id TEXT NOT NULL,category TEXT NOT NULL,status TEXT NOT NULL DEFAULT 'not_checked',details TEXT NOT NULL DEFAULT '',source_url TEXT NOT NULL DEFAULT '',source_checked_at TEXT,UNIQUE(order_id,category),FOREIGN KEY(order_id) REFERENCES orders(id));''')
+        if 'badge_public' not in {r[1] for r in con.execute('PRAGMA table_info(orders)')}:
+            con.execute('ALTER TABLE orders ADD COLUMN badge_public INTEGER NOT NULL DEFAULT 0')
 init()
 
 def get_order(order_id):
@@ -45,6 +47,9 @@ def get_order(order_id):
 
 def get_findings(order_id):
     with db() as con: return [dict(r) for r in con.execute('SELECT * FROM findings WHERE order_id=? ORDER BY id',(order_id,))]
+
+def badge_active(o):
+    return bool(o and o['payment_status']=='paid' and o['badge_status']=='no_issues_identified_in_reviewed_records' and o['review_due_at'] and o['review_due_at']>now())
 
 def authorized(order,token): return order and secrets.compare_digest(order['access_token'],token or '')
 def require_admin(token):
@@ -58,7 +63,7 @@ def view(request,name,**context): return templates.TemplateResponse(request,name
 async def privacy_headers(request,call_next):
     response=await call_next(request)
     response.headers['Referrer-Policy']='no-referrer'
-    if request.url.path.startswith(('/admin','/order','/report','/verify')):
+    if request.url.path.startswith(('/admin','/order','/report','/verify','/certificate')):
         response.headers['Cache-Control']='no-store'
         response.headers['X-Robots-Tag']='noindex'
     return response
@@ -81,7 +86,7 @@ def order(address:str=Form(...),email:str=Form(...),apn:str=Form('')):
 def order_page(request:Request,oid:str,token:str=''):
     o=get_order(oid)
     if not authorized(o,token): raise HTTPException(404,'Order not found')
-    return view(request,'order.html',o=o,findings=get_findings(oid),token=token,price=PRICE_CENTS/100)
+    return view(request,'order.html',o=o,findings=get_findings(oid),token=token,price=PRICE_CENTS/100,eligible=badge_active(o),public_url=f'{PUBLIC_URL}/verify/{oid}')
 
 @app.post('/checkout/{oid}')
 def checkout(oid:str,token:str=Form(...)):
@@ -133,7 +138,7 @@ def save_finding(request:Request,oid:str,category:str,status:str=Form(...),detai
         except ValueError: raise HTTPException(422,'Use a valid, non-future ISO 8601 timestamp including timezone')
     with db() as con:
         con.execute('UPDATE findings SET status=?,details=?,source_url=?,source_checked_at=? WHERE order_id=? AND category=?',(status,details,source_url,checked,oid,category))
-        con.execute("UPDATE orders SET badge_status='not_eligible',records_checked_at=NULL,review_due_at=NULL,badge_updated_at=?,updated_at=? WHERE id=?",(now(),now(),oid))
+        con.execute("UPDATE orders SET badge_status='not_eligible',badge_public=0,records_checked_at=NULL,review_due_at=NULL,badge_updated_at=?,updated_at=? WHERE id=?",(now(),now(),oid))
     return RedirectResponse(f'/admin/{oid}?admin_token={admin_token}',303)
 
 @app.post('/admin/{oid}/evaluate')
@@ -157,8 +162,62 @@ def evaluate(request:Request,oid:str,admin_token:str=Form('')):
 def verify(request:Request,oid:str):
     o=get_order(oid)
     if not o: raise HTTPException(404)
-    active=o['badge_status']=='no_issues_identified_in_reviewed_records' and o['review_due_at'] and o['review_due_at']>now()
+    active=badge_active(o) and bool(o['badge_public'])
     return view(request,'verify.html',o=o,findings=get_findings(oid),active=active)
+
+@app.post('/order/{oid}/share')
+def share_badge(oid:str,token:str=Form(...),publish:bool=Form(...)):
+    o=get_order(oid)
+    if not authorized(o,token): raise HTTPException(404)
+    if publish and not badge_active(o): raise HTTPException(403,'An active research badge is required')
+    with db() as con:
+        con.execute('UPDATE orders SET badge_public=?,updated_at=? WHERE id=?',(int(publish),now(),oid))
+    return RedirectResponse(f'/order/{oid}?token={token}',303)
+
+@app.get('/certificate/{oid}.pdf')
+def certificate(oid:str,token:str=''):
+    o=get_order(oid)
+    if not authorized(o,token): raise HTTPException(404)
+    if not badge_active(o) or not o['badge_public']:
+        raise HTTPException(403,'Activate public sharing of an eligible badge first')
+    from reportlab.lib import colors
+    from reportlab.lib.utils import simpleSplit
+    from reportlab.graphics.barcode.qr import QrCodeWidget
+    from reportlab.graphics.shapes import Drawing
+    from reportlab.graphics import renderPDF
+    buf=io.BytesIO();c=canvas.Canvas(buf,pagesize=letter)
+    c.setTitle('LLTOOLJ Property Records Reviewed Certificate')
+    navy=colors.HexColor('#0b2438');teal=colors.HexColor('#087d80')
+    c.setStrokeColor(teal);c.setLineWidth(2);c.roundRect(32,32,548,728,14,stroke=1,fill=0)
+    c.setFillColor(navy);c.setFont('Helvetica-Bold',25);c.drawCentredString(306,712,'LLTOOLJ.com')
+    c.setFillColor(teal);c.setFont('Helvetica-Bold',15);c.drawCentredString(306,675,'PROPERTY RECORDS REVIEWED')
+    c.setFillColor(navy);c.setFont('Helvetica-Bold',22);c.drawCentredString(306,640,'Seller Research Certificate')
+    c.setFont('Helvetica',10);c.drawCentredString(306,615,'No issues identified in the reviewed records')
+    y=578
+    for part in simpleSplit(o['address'],'Helvetica-Bold',15,480):
+        c.setFont('Helvetica-Bold',15);c.drawCentredString(306,y,part);y-=19
+    c.setFont('Helvetica',11);c.drawCentredString(306,y-5,f'APN: {o["apn"] or "Not supplied"}')
+    y-=38
+    c.setStrokeColor(colors.HexColor('#dce5eb'));c.line(64,y,548,y);y-=24
+    for f in get_findings(oid):
+        c.setFont('Helvetica-Bold',11);c.drawString(72,y,f['category'].title())
+        c.setFont('Helvetica',10);c.drawRightString(540,y,'No issues identified | '+f['source_checked_at'][:10])
+        y-=20
+    c.setFont('Helvetica',10);c.drawCentredString(306,y-10,'Reviewed: '+o['records_checked_at'][:10]+'   |   Review due: '+o['review_due_at'][:10])
+    c.drawCentredString(306,y-29,'Verification ID: '+oid)
+    url=f'{PUBLIC_URL}/verify/{oid}'
+    qr=QrCodeWidget(url);x0,y0,x1,y1=qr.getBounds();size=94
+    d=Drawing(size,size,transform=[size/(x1-x0),0,0,size/(y1-y0),0,0]);d.add(qr)
+    renderPDF.draw(d,c,259,155)
+    c.setFillColor(navy);c.setFont('Helvetica-Bold',10);c.drawCentredString(306,142,'Scan to check current badge status')
+    c.setFont('Helvetica',9);c.drawCentredString(306,128,url)
+    c.linkURL(url,(55,121,557,140),relative=0)
+    disclaimer='Private research summary, not a government certification, title examination, legal opinion, title insurance, or guarantee of clear title. Records may be incomplete, delayed, or changed. Buyers should obtain independent title review.'
+    c.setFont('Helvetica',10)
+    for i,part in enumerate(simpleSplit(disclaimer,'Helvetica',10,468)):
+        c.drawCentredString(306,99-i*13,part)
+    c.save();buf.seek(0)
+    return StreamingResponse(buf,media_type='application/pdf',headers={'Content-Disposition':f'attachment; filename="LLTOOLJ-Certificate-{oid}.pdf"'})
 
 @app.get('/report/{oid}.pdf')
 def report(oid:str,token:str=''):
