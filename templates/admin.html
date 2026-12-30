@@ -1,0 +1,1 @@
+{% extends 'base.html' %}{% block content %}<section class="narrow"><h1>Research administration</h1><p>Most recent orders</p>{% for o in orders %}<div class="panel"><a href="/admin/{{o.id}}?admin_token={{admin_token|urlencode}}">{{o.id}}</a> · {{o.address}} · {{o.payment_status}} · {{o.badge_status}}</div>{% else %}<p>No orders yet.</p>{% endfor %}</section>{% endblock %}
